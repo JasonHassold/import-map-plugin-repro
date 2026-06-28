@@ -1,0 +1,13 @@
+{
+  "name": "import-map-plugin-repro",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vite build",
+    "verify": "node verify.mjs"
+  },
+  "devDependencies": {
+    "vite": "^8.1.0",
+    "vite-plugin-shopify-import-maps": "^0.7.3"
+  }
+}
