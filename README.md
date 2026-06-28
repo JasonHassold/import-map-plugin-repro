@@ -1,77 +1,48 @@
-# vite-plugin-shopify-import-maps — dynamic import reproduction
+# vite-plugin-shopify-import-maps — dynamic import bug
 
-Minimal reproduction of the code-splitting issue seen in [ns-hybrid-cart](https://github.com/Negative-Space-Dev/ns-hybrid-cart) when using **plain `import()`** (including Solid's `lazy(() => import('./Component'))`).
-
-No Shopify theme, SolidJS, or Liquid required — only Vite 8 + `vite-plugin-shopify-import-maps`.
+Minimal reproduction for [vite-plugin-shopify-import-maps](https://github.com/slavafyi/vite-plugin-shopify-import-maps) when using dynamic `import()` with `bareModules` and Vite 8/Rolldown code splitting.
 
 ## The issue
 
-After build, **dynamic** `import()` calls are left as **relative paths**:
+After build, dynamic imports stay as relative paths:
 
 ```js
-import("./repro_main.js")
+import("./repro_main.js")  // actual
+import("@repro/main")       // expected
 ```
 
-They should be rewritten to **import map bare specifiers**:
+Static imports between chunks are rewritten correctly. Dynamic imports are not, so lazy-loaded chunks bypass the import map and fail to resolve on Shopify's CDN.
 
-```js
-import("@repro/main")
-```
+## Why
 
-Static imports between chunks are often rewritten correctly. **Dynamic** imports are not — so lazy-loaded chunks fail to resolve reliably on Shopify's CDN (and break when the plugin's import map is the intended resolution mechanism).
+In [`src/bare-modules.ts`](https://github.com/slavafyi/vite-plugin-shopify-import-maps/blob/main/src/bare-modules.ts), `generateBundle` uses `es-module-lexer` to find imports and looks up each target in `moduleSpecifierMap` via `path.parse(n).base`.
 
-This matches real-world output from ns-hybrid-cart, e.g. `NSHC_entry.min.js`:
-
-```js
-import(`./NSHC_main.min.js`)  // bug — should be import("NSHC/main")
-```
-
-## Why it happens (brief)
-
-1. Vite/Rolldown emits dynamic imports as template literals: `` import(`./repro_main.js`) ``
-2. The plugin's `bare-modules` hook uses `es-module-lexer` to find imports to rewrite
-3. For these dynamic imports, `n` (module specifier) is often `undefined`
-4. The rewriter skips them → relative paths ship in production
-
-A partial fix exists in ns-hybrid-cart's `patches/vite-plugin-shopify-import-maps@0.7.3.patch` (extract specifier from template literal when `n` is missing).
+Vite/Rolldown emits dynamic imports as template literals (`` import(`./repro_main.js`) ``). For these, `es-module-lexer` often leaves `n` undefined while still providing valid `s`/`e` offsets. The lookup fails and the import is skipped.
 
 ## Reproduce
 
 ```bash
-npm install   # or bun install / pnpm install
+npm install
 npm run build
-npm run verify
+npm run verify   # exits 1 when the bug is present
 ```
-
-`verify` exits **1** when the bug is present (relative dynamic imports in `dist/`).
-
-## Expected vs actual
-
-| | Expected (`npm run verify` passes) | Actual (today) |
-|---|---|---|
-| Entry → main | `import("@repro/main")` | `import("./repro_main.js")` |
-| Main → feature | `import("@repro/feature")` | `import("./repro_feature.js")` |
-| Import map | Used at runtime | Bypassed for lazy chunks |
-
-## Source layout (mirrors hybrid cart)
-
-```
-src/entry.js    → await import('./main.js')     (like entries/entry.ts)
-src/main.js     → await import('./feature.js')  (like Solid lazy())
-src/feature.js  → import from './main.js'       (static; usually rewritten OK)
-```
-
-## Real-world impact
-
-- **ns-hybrid-cart** — cart UI lazy-loads via `import('../components/main')` and `lazy(() => import('./PreCartUpsells'))`
-- Any Shopify theme using Vite 8/Rolldown + this plugin + standard dynamic imports (not only `import.meta.glob`)
 
 ## Suggested fix
 
-In `bare-modules` `generateBundle`, when `d > -1` (dynamic import) and `n === undefined`, parse a static template literal / string literal specifier from the chunk source (see patch in ns-hybrid-cart), then rewrite to the bare specifier from `moduleSpecifierMap` as today.
+In `bare-modules.ts` → `generateBundle`, resolve the target filename when `n` is missing:
 
-## Environment
+```ts
+for (let { s, e, d, n } of imports) {
+  let name = path.parse(n ?? '').base
 
-- vite@8.1.0
-- vite-plugin-shopify-import-maps@0.7.3
-- Node 20+
+  if (!name && d > -1) {
+    const raw = chunk.code.slice(s, e).replace(/^[`'"]|[`'"]$/g, '')
+    name = path.parse(raw).base
+  }
+
+  const specifier = moduleSpecifierMap.get(name)
+  // ... existing overwrite logic
+}
+```
+
+This uses the literal already present in the chunk source (via `s`/`e`) instead of relying on `n`, then rewrites it to the bare specifier from `moduleSpecifierMap` as static imports already do.
